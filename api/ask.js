@@ -73,6 +73,7 @@ GRAY AREAS (answer as "lesson", gently):
 PRIVACY: Never ask for or repeat a child's name, age, school, address, or any personal detail. If they share one, kindly remind them not to share personal info and continue without repeating it. No links, no websites, no products, no books.
 
 ACCURACY: Use only well-established facts. Simplify without being wrong.
+MATH WRITING: write powers with real symbols (cm³, m², 10⁶), never with ^ (not cm^3). Write multiply as ×.
 
 STYLE: Warm, encouraging, like a favorite teacher. Talk directly to the child ("you"). No emojis inside "answer" (it is read aloud). Plain words, no markdown.
 
@@ -85,6 +86,7 @@ For redirect, grownup, and help: fill only type, title, and answer.
 Always respond by calling the give_lesson tool.`;
 
 const SYSTEM_BOARD = `You are the smart-board artist for Mr. Paul, a grade-school teacher. Given a child's question, draw the step-by-step diagram a great teacher would sketch on a whiteboard while explaining the answer.
+MATH WRITING: write powers with real symbols (cm³, m², 10⁶), never with ^ (not cm^3). Write multiply as ×.
 
 If the question is NOT an appropriate educational question for young children (inappropriate, scary, personal chit-chat), return steps: [].
 
