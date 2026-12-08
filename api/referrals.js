@@ -2,7 +2,7 @@
 //
 // What it does
 //  1. checkout.session.completed (a new LearnWow member): creates their personal code, e.g. SARAHWOW,
-//     on the $5 coupon (first-time customers only) and saves it on their Stripe customer.
+//     on the friend coupon (half off: $15 off the first month, first-time customers only) and saves it on their Stripe customer.
 //  2. invoice.paid (a real charge, not the $0 trial): if the invoice used a member's code, the member
 //     who owns that code earns $5 (once per friend). Credits are applied as Stripe customer balance,
 //     at most $25 per calendar month; anything above waits and rolls over to the next month.
@@ -12,7 +12,8 @@
 //   STRIPE_KEY          Stripe restricted key (see the setup steps Paul was given)
 //   STRIPE_REF_WHSEC    signing secret of the Stripe webhook that points here
 //   LW_PRICE_ID         LearnWow price (default: price_1UdbTwBWliYeTglIcALzstPH)
-//   LW_COUPON           coupon id for the friend's $5 off (default: SHARESAVE5)
+//   LW_COUPON           coupon id for the friend's discount (default: SHAREHALF = $15 off, "half off" the first month)
+//   Upgrade older codes: open /api/referrals?upgrade=1 once. Codes still on an old coupon move to LW_COUPON, same names.
 //   LW_CREDIT_CENTS     credit per friend in cents (default 500)
 //   LW_CAP_CENTS        most credit applied per month in cents (default 2500)
 //   LW_NOTIFY_URL       optional: a Zapier or GHL webhook URL that gets new_member / credit_earned events
@@ -26,7 +27,7 @@ const crypto = require("crypto");
 const STRIPE_KEY = process.env.STRIPE_KEY || "";
 const WHSEC = process.env.STRIPE_REF_WHSEC || "";
 const PRICE_ID = process.env.LW_PRICE_ID || "price_1UdbTwBWliYeTglIcALzstPH";
-const COUPON = process.env.LW_COUPON || "SHARESAVE5";
+const COUPON = process.env.LW_COUPON || "SHAREHALF";
 const CREDIT = parseInt(process.env.LW_CREDIT_CENTS || "500", 10);
 const CAP = parseInt(process.env.LW_CAP_CENTS || "2500", 10);
 const NOTIFY = process.env.LW_NOTIFY_URL || "";
@@ -137,22 +138,60 @@ async function codeTaken(code) {
   const j = await stripe("GET", "/promotion_codes", { code, limit: 1 });
   return j.data && j.data.length > 0;
 }
+async function createPromo(code, customerId) {
+  const common = { code, restrictions: { first_time_transaction: "true" }, metadata: { lw_referrer: customerId } };
+  try {
+    // newer Stripe API versions: promotion[type]=coupon, promotion[coupon]=...
+    return await stripe("POST", "/promotion_codes", Object.assign({ promotion: { type: "coupon", coupon: COUPON } }, common));
+  } catch (e) {
+    if (e.code !== "parameter_unknown" && e.code !== "parameter_missing") throw e;
+    // older API versions: coupon=...
+    return await stripe("POST", "/promotion_codes", Object.assign({ coupon: COUPON }, common));
+  }
+}
+function promoCouponId(pc) {
+  if (!pc) return "";
+  const c = (pc.promotion && pc.promotion.coupon) || pc.coupon;
+  return typeof c === "string" ? c : (c && c.id) || "";
+}
+// Move one member code to the current coupon, keeping the same name. Safe to run again.
+async function upgradePromo(pc) {
+  if (!pc || !pc.active || !pc.metadata || !pc.metadata.lw_referrer) return "skipped";
+  if (promoCouponId(pc) === COUPON) return "already";
+  await stripe("POST", "/promotion_codes/" + pc.id, { active: "false" });
+  try { await createPromo(pc.code, pc.metadata.lw_referrer); }
+  catch (e) { await stripe("POST", "/promotion_codes/" + pc.id, { active: "true" }); throw e; }
+  return "moved";
+}
+async function upgradeCode(code) {
+  const j = await stripe("GET", "/promotion_codes", { code, active: "true", limit: 10 });
+  for (const pc of j.data || []) await upgradePromo(pc);
+}
+async function upgradeAll() {
+  const out = { moved: [], already: 0, skipped: 0 };
+  let starting_after;
+  for (let page = 0; page < 50; page++) {
+    const j = await stripe("GET", "/promotion_codes", { active: "true", limit: 100, starting_after });
+    for (const pc of j.data || []) {
+      const r = await upgradePromo(pc);
+      if (r === "moved") out.moved.push(pc.code); else if (r === "already") out.already++; else out.skipped++;
+    }
+    if (!j.has_more || !(j.data || []).length) break;
+    starting_after = j.data[j.data.length - 1].id;
+  }
+  return out;
+}
 async function makeCode(customerId, name, email) {
   const cust = await stripe("GET", "/customers/" + customerId);
-  if (cust.metadata && cust.metadata.lw_code) return { code: cust.metadata.lw_code, existed: true };
+  if (cust.metadata && cust.metadata.lw_code) {
+    try { await upgradeCode(cust.metadata.lw_code); } catch (e) {}
+    return { code: cust.metadata.lw_code, existed: true };
+  }
   const base = baseFromName(name || cust.name, email || cust.email);
   // Code pattern: first name + WOW (SARAHWOW). Taken? SARAHWOW2, SARAHWOW3, ...
   let code = base + "WOW";
   for (let n = 2; n < 60 && (await codeTaken(code)); n++) code = base + "WOW" + n;
-  const common = { code, restrictions: { first_time_transaction: "true" }, metadata: { lw_referrer: customerId } };
-  try {
-    // newer Stripe API versions: promotion[type]=coupon, promotion[coupon]=...
-    await stripe("POST", "/promotion_codes", Object.assign({ promotion: { type: "coupon", coupon: COUPON } }, common));
-  } catch (e) {
-    if (e.code !== "parameter_unknown" && e.code !== "parameter_missing") throw e;
-    // older API versions: coupon=...
-    await stripe("POST", "/promotion_codes", Object.assign({ coupon: COUPON }, common));
-  }
+  await createPromo(code, customerId);
   await stripe("POST", "/customers/" + customerId, { metadata: { lw_code: code } });
   return { code, existed: false };
 }
@@ -263,10 +302,11 @@ async function lookupMember(pass) {
   if (!customer) return { status: "no_billing" };
   let code = customer.metadata && customer.metadata.lw_code;
   if (!code) code = (await makeCode(customer.id, customer.name, customer.email)).code;
+  else { try { await upgradeCode(code); } catch (e) {} }
   const k = customer.id;
   const [friends, earned, waiting, applied] = await redis([["GET", `lw:ref:friends:${k}`], ["GET", `lw:ref:earned:${k}`], ["GET", `lw:ref:bank:${k}`], ["GET", `lw:ref:applied:${k}:${month()}`]]);
   let signedUp = 0;
-  try { const pc = await stripe("GET", "/promotion_codes", { code, limit: 1 }); signedUp = (pc.data && pc.data[0] && pc.data[0].times_redeemed) || 0; } catch (e) {}
+  try { const pc = await stripe("GET", "/promotion_codes", { code, limit: 20 }); signedUp = (pc.data || []).reduce((n, x) => n + (x.times_redeemed || 0), 0); } catch (e) {}
   return {
     status: "ok", code,
     friends_signed_up: signedUp,
@@ -310,6 +350,11 @@ module.exports = async (req, res) => {
     try { const out = await lookupMember(req.headers["x-lw-pass"] || ""); res.statusCode = 200; return res.end(JSON.stringify(out)); }
     catch (e) { res.statusCode = 500; return res.end(JSON.stringify({ status: "error", error: e.message })); }
   }
+  if (req.method === "GET" && req.query && req.query.upgrade) {
+    res.setHeader("Content-Type", "application/json");
+    try { const out = await upgradeAll(); res.statusCode = 200; return res.end(JSON.stringify({ ok: true, coupon: COUPON, ...out })); }
+    catch (e) { res.statusCode = 500; return res.end(JSON.stringify({ ok: false, error: e.message })); }
+  }
   if (req.method !== "POST") {
     res.statusCode = 200; res.setHeader("Content-Type", "application/json");
     return res.end(JSON.stringify({ ok: true, ready: !!(STRIPE_KEY && WHSEC && RURL && RTOK) }));
@@ -338,4 +383,4 @@ module.exports = async (req, res) => {
   }
 };
 module.exports.config = { api: { bodyParser: false } };
-module.exports._test = { handle, verify, baseFromName, lookupMember, toGHL };
+module.exports._test = { handle, verify, baseFromName, lookupMember, toGHL, upgradeAll, upgradePromo };
