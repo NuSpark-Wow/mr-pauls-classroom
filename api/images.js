@@ -3,8 +3,8 @@
 // ("no known restrictions" only), Openverse (CC0 + public domain mark), The Met and the Cleveland
 // Museum of Art (open access, CC0), the Smithsonian (open access, CC0; needs the free
 // SMITHSONIAN_API_KEY in Vercel), and NASA.
-// When none of those has a good match, the best photo from a Google Images search (Serper, needs
-// SERPER_API_KEY in Vercel) is shown instead, credited with its website and a link back to it. Each web
+// When none of those has a good match, the best photo from a Brave image search (, needs
+// BRAVE_API_KEY in Vercel) is shown instead, credited with its website and a link back to it. Each web
 // photo is first checked by a quick AI look: family-safe, really showing the subject, not a watermarked
 // stock image or a page of text.
 // The search words come from the tool's own answer, or from a visitor using "Replace it" under a photo;
@@ -146,11 +146,11 @@ async function fromCleveland(q, quoted, seen) {
   return null;
 }
 
-// Google Images through Serper. Stock-photo sellers and social sites are skipped (watermarks, broken links).
+// Web photos through Brave image search. Stock-photo sellers and social sites are skipped (watermarks, broken links).
 const SKIP_SITES = /(fbsbx|facebook|instagram|tiktok|twitter|x\.com|threads\.net|pinterest|pinimg|shutterstock|alamy|gettyimages|istockphoto|dreamstime|depositphotos|123rf|stock\.adobe|agefotostock|bigstock|vectorstock|freepik|ebay|amazon|etsy|walmart|redbubble|teepublic)/i;
-async function serper(q, safe) {
-  const key = String(process.env.SERPER_API_KEY || "").trim();
-  return fetch("https://google.serper.dev/images", { method: "POST", signal: AbortSignal.timeout(8000),
+async function braveSearch(q, safe) {
+  const key = String(process.env.BRAVE_API_KEY || "").trim();
+  return braveImageFetch({ method: "POST", signal: AbortSignal.timeout(8000),
     headers: { "X-API-KEY": key, "content-type": "application/json" },
     body: JSON.stringify(safe ? { q, num: 20, gl: "us", hl: "en", safe: "active" } : { q, num: 20, gl: "us", hl: "en" }) });
 }
@@ -181,14 +181,14 @@ async function looksRight(q, it) {
 }
 async function fromWeb(q, quoted, seen) {
   lastWebNote = "";
-  if (!String(process.env.SERPER_API_KEY || "").trim()) return null;
+  if (!String(process.env.BRAVE_API_KEY || "").trim()) return null;
   const gq = quoted || q;
-  let r = await serper(gq, true);
-  // Serper's free plan refuses quotation marks; then the same words go without them
-  if (r.status === 400 && quoted) r = await serper(quoted.replace(/"/g, ""), true);
-  if (r.status === 400) r = await serper(quoted ? quoted.replace(/"/g, "") : q, false);
+  let r = await braveSearch(gq, true);
+  // if an exact-name search fails, the same words go without quotation marks
+  if (r.status === 400 && quoted) r = await braveSearch(quoted.replace(/"/g, ""), true);
+  if (r.status === 400) r = await braveSearch(quoted ? quoted.replace(/"/g, "") : q, false);
   // an exact-name search that finds nothing tries again without the quotes
-  if (r.ok && quoted) { const j = await r.clone().json().catch(() => ({})); if (!(j.images || []).length) r = await serper(quoted.replace(/"/g, ""), true); }
+  if (r.ok && quoted) { const j = await r.clone().json().catch(() => ({})); if (!(j.images || []).length) r = await braveSearch(quoted.replace(/"/g, ""), true); }
   if (!r.ok) { const why = await r.text().catch(() => ""); throw new Error("HTTP " + r.status + " " + why.replace(/\s+/g, " ").slice(0, 60)); }
   const all = (await r.json()).images || [];
   const list = all.filter(it => it.imageUrl && /^https:\/\//i.test(it.imageUrl)
@@ -231,9 +231,9 @@ async function commonsDiagrams(q) {
   return out;
 }
 async function webDiagrams(q) {
-  if (!String(process.env.SERPER_API_KEY || "").trim()) return [];
-  let r = await serper(q, true); if (r.status === 400) r = await serper(q, false);
-  if (!r.ok) throw new Error("serper " + r.status);
+  if (!String(process.env.BRAVE_API_KEY || "").trim()) return [];
+  let r = await braveSearch(q, true); if (r.status === 400) r = await braveSearch(q, false);
+  if (!r.ok) throw new Error("brave " + r.status);
   const out = [];
   for (const it of (await r.json()).images || []) {
     if (!it.imageUrl || !/^https:\/\//i.test(it.imageUrl) || /\.gif(\?|$)/i.test(it.imageUrl)) continue;
@@ -321,7 +321,7 @@ module.exports = async (req, res) => {
     const notes = [];
     const image = await findDiagram(dq, parts || dq, notes);
     if (req.query.debug) { res.setHeader("Cache-Control", "no-store"); return res.json({ image, notes }); }
-    res.setHeader("Cache-Control", image ? "public, s-maxage=2592000" : "public, s-maxage=86400");
+    res.setHeader("Cache-Control", image && image.web ? "no-store" : image ? "public, s-maxage=2592000" : "public, s-maxage=86400"); // Brave web photos are never cached
     return res.json({ image });
   }
   // The tool writes the exact name in quotes plus a category, e.g. "Happy Days" TV show. The quotes go to
@@ -351,7 +351,7 @@ module.exports = async (req, res) => {
     report.smithsonian_key_set = !!process.env.SMITHSONIAN_API_KEY;
     report.web_check = lastWebNote;
     report.google_search = quoted || q;
-    report.serper_key_set = !!String(process.env.SERPER_API_KEY || "").trim();
+    report.brave_key_set = !!String(process.env.BRAVE_API_KEY || "").trim();
     res.setHeader("Cache-Control", "no-store"); return res.json(report);
   }
   // every photo gets a quick AI look before it is shown (web photos had theirs already):
@@ -361,7 +361,7 @@ module.exports = async (req, res) => {
       const img = await fn(q, quoted, seen);
       if (!img || !img.src) continue;
       if (!img.web) { const ok = await looksRight(quoted || q, { thumbnailUrl: img.src }); if (ok !== true && !/too big|no anthropic/.test(String(ok))) continue; }
-      res.setHeader("Cache-Control", "public, s-maxage=604800"); return res.json({ image: img });
+      res.setHeader("Cache-Control", img.web ? "no-store" : "public, s-maxage=604800"); return res.json({ image: img }); // Brave web photos are never cached
     } catch (e) {}
   }
   res.setHeader("Cache-Control", "public, s-maxage=86400");
@@ -391,4 +391,28 @@ function blockRequest(res) {
   res.statusCode = 403;
   res.setHeader("content-type", "application/json");
   res.end(JSON.stringify({ error: "not_allowed", message: "This tool only works on NuSpark websites." }));
+}
+
+
+// ---------- Brave image search ----------
+// Web photos come from Brave Image Search (needs BRAVE_API_KEY in this Vercel project). The answer is put in the
+// same shape the code above already reads (images: imageUrl, thumbnailUrl, title, link, domain, source, imageWidth).
+// Brave's terms don't allow storing these results, so web photos are never saved or cached.
+async function braveImageFetch(opts) {
+  const fake = (status, data) => ({ ok: status >= 200 && status < 300, status, json: async () => data, text: async () => JSON.stringify(data), clone() { return fake(status, data); } });
+  let q = "", n = 20;
+  try { const b = JSON.parse((opts && opts.body) || "{}"); q = String(b.q || ""); n = Math.min(Math.max(parseInt(b.num, 10) || 20, 1), 100); } catch (e) {}
+  const key = String(process.env.BRAVE_API_KEY || "").trim();
+  if (!key || !q) return fake(key ? 400 : 401, { images: [] });
+  const r = await fetch("https://api.search.brave.com/res/v1/images/search?safesearch=strict&count=" + n + "&q=" + encodeURIComponent(q),
+    { headers: { "Accept": "application/json", "X-Subscription-Token": key }, signal: (opts && opts.signal) || AbortSignal.timeout(8000) });
+  if (!r.ok) return fake(r.status, { images: [] });
+  const d = await r.json();
+  const images = (d.results || []).map(x => {
+    const p = x.properties || {}, t = x.thumbnail || {}; let domain = "";
+    try { domain = new URL(x.url).hostname.replace(/^www\./, ""); } catch (e) {}
+    return { imageUrl: p.url || "", thumbnailUrl: t.src || "", title: x.title || "", link: x.url || "", domain, source: x.source || domain,
+      imageWidth: p.width || t.width || 0, imageHeight: p.height || t.height || 0 };
+  });
+  return fake(200, { images });
 }
